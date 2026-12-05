@@ -1,5 +1,5 @@
+
 const express = require("express");
-const Stripe = require("stripe");
 
 const app = express();
 app.use(express.json({ limit: "1mb" }));
@@ -7,17 +7,33 @@ app.use(express.urlencoded({ extended: true, limit: "1mb" }));
 
 const PORT = process.env.PORT || 3000;
 const STRIPE_SECRET_KEY = String(process.env.STRIPE_SECRET_KEY || "").trim();
-const stripe = STRIPE_SECRET_KEY ? new Stripe(STRIPE_SECRET_KEY) : null;
-
 const ADM_USER = String(process.env.ADM_USER || "admin").trim();
 const ADM_PASS = String(process.env.ADM_PASS || "admin123");
 const CONCURRENCY_LIMIT = 5;
 
+let stripeClient = null;
+let stripeLoadError = null;
+
+function getStripe() {
+  if (!STRIPE_SECRET_KEY) {
+    return { client: null, error: "STRIPE_SECRET_KEY não configurada na Vercel." };
+  }
+  if (stripeClient) {
+    return { client: stripeClient, error: null };
+  }
+  try {
+    const Stripe = require("stripe");
+    stripeClient = new Stripe(STRIPE_SECRET_KEY);
+    return { client: stripeClient, error: null };
+  } catch (err) {
+    stripeLoadError = err.message || "Falha ao carregar módulo stripe";
+    return { client: null, error: stripeLoadError };
+  }
+}
+
 function parseCardLine(line) {
   const cleaned = String(line || "").trim();
-  if (!cleaned) {
-    return { valid: false, error: "Linha vazia" };
-  }
+  if (!cleaned) return { valid: false, error: "Linha vazia" };
 
   const parts = cleaned
     .split(/[|/:;\s]+/)
@@ -39,9 +55,7 @@ function parseCardLine(line) {
   if (!expMonth || expMonth < 1 || expMonth > 12) {
     return { valid: false, number, error: "Mês inválido" };
   }
-  if (expYear > 0 && expYear < 100) {
-    expYear += 2000;
-  }
+  if (expYear > 0 && expYear < 100) expYear += 2000;
   if (!expYear || expYear < 2024 || expYear > 2045) {
     return { valid: false, number, error: "Ano inválido" };
   }
@@ -52,7 +66,6 @@ function parseCardLine(line) {
   return { valid: true, number, expMonth, expYear, cvc };
 }
 
-// Validação sem cobrança: PaymentMethod + Customer + SetupIntent (off_session)
 async function verifySingleCard(rawLine) {
   const started = Date.now();
   const parsed = parseCardLine(rawLine);
@@ -68,6 +81,7 @@ async function verifySingleCard(rawLine) {
     };
   }
 
+  const { client: stripe, error: keyErr } = getStripe();
   if (!stripe) {
     return {
       raw: rawLine,
@@ -76,7 +90,7 @@ async function verifySingleCard(rawLine) {
       verdict: "NÃO APTO 😔",
       charged: false,
       ms: Date.now() - started,
-      message: "STRIPE_SECRET_KEY não configurada na Vercel"
+      message: keyErr
     };
   }
 
@@ -128,7 +142,7 @@ async function verifySingleCard(rawLine) {
       verdict: "NÃO APTO 😔",
       charged: false,
       ms: Date.now() - started,
-      message: err.message || "Recusado / erro na Stripe"
+      message: err.message || "Falha na validação Stripe"
     };
   }
 }
@@ -147,9 +161,7 @@ async function verifyBatchConcurrent(items, concurrency = CONCURRENCY_LIMIT) {
 
   const workersCount = Math.min(concurrency, items.length);
   const workers = [];
-  for (let i = 0; i < workersCount; i++) {
-    workers.push(worker());
-  }
+  for (let i = 0; i < workersCount; i++) workers.push(worker());
   await Promise.all(workers);
   return output;
 }
@@ -167,7 +179,6 @@ app.get(["/api/health", "/health"], (req, res) => {
 app.post(["/api/adm-login", "/adm-login"], (req, res) => {
   const user = String(req.body?.user || "").trim();
   const pass = String(req.body?.pass || "");
-
   if (user === ADM_USER && pass === ADM_PASS) {
     return res.json({ ok: true, user });
   }
@@ -177,9 +188,7 @@ app.post(["/api/adm-login", "/adm-login"], (req, res) => {
 app.post(["/api/verify", "/verify"], async (req, res) => {
   try {
     const line = String(req.body?.card || req.body?.line || "").trim();
-    if (!line) {
-      return res.status(400).json({ ok: false, error: "Informe os dados do cartão." });
-    }
+    if (!line) return res.status(400).json({ ok: false, error: "Informe os dados do cartão." });
     const result = await verifySingleCard(line);
     return res.json({ ok: true, charged: false, result });
   } catch (err) {
@@ -196,12 +205,8 @@ app.post(["/api/verify-batch", "/verify-batch"], async (req, res) => {
           .map((l) => l.trim())
           .filter(Boolean);
 
-    if (!rawList.length) {
-      return res.status(400).json({ ok: false, error: "Lista vazia para verificar." });
-    }
-    if (rawList.length > 50) {
-      return res.status(400).json({ ok: false, error: "Máximo de 50 itens por lote." });
-    }
+    if (!rawList.length) return res.status(400).json({ ok: false, error: "Lista vazia para verificar." });
+    if (rawList.length > 50) return res.status(400).json({ ok: false, error: "Máximo de 50 itens por lote." });
 
     const results = await verifyBatchConcurrent(rawList, CONCURRENCY_LIMIT);
     const liveCount = results.filter((r) => r.apto).length;
@@ -289,10 +294,7 @@ function renderTerminalHtml() {
       color: #d0d7de;
       border: 1px solid #303b4b;
     }
-    button.warn {
-      background: #9a6700;
-      color: #fff;
-    }
+    button.warn { background: #9a6700; color: #fff; }
     button:disabled { opacity: 0.6; cursor: not-allowed; }
     .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
     .stats {
@@ -609,4 +611,83 @@ function renderTerminalHtml() {
           return;
         }
         lastResults = Array.isArray(data.results) ? data.results : [];
-      
+        const napto = typeof data.notAptCount === "number" ? data.notAptCount : (data.total - data.liveCount);
+        setStats(data.total, data.liveCount, napto);
+        const linhas = lastResults.map((item, idx) => formatItem(item, idx));
+        outputBox.textContent =
+          "RESUMO: Total " + data.total + " | APTOS 😊: " + data.liveCount + " | NÃO APTOS 😔: " + napto + "\n\n" +
+          linhas.join("\n");
+      } catch (err) {
+        outputBox.textContent = "[ERRO] " + err.message;
+      } finally {
+        btnBatch.disabled = false;
+      }
+    });
+
+    btnDedup.addEventListener("click", () => {
+      const lines = getLines();
+      const unique = Array.from(new Set(lines));
+      const removed = lines.length - unique.length;
+      batchInput.value = unique.join("\n");
+      updateCounter();
+      outputBox.textContent = removed > 0
+        ? "Removido(s) " + removed + " duplicado(s). Restam " + unique.length + " linha(s)."
+        : "Nenhum duplicado encontrado (" + unique.length + " linha(s)).";
+    });
+
+    btnCopyAptas.addEventListener("click", async () => {
+      const aptas = lastResults.filter((i) => Boolean(i.apto));
+      if (!aptas.length) {
+        outputBox.textContent = "[AVISO] Nenhum item APTO 😊 para copiar.";
+        return;
+      }
+      const txt = aptas.map((i, idx) => formatItem(i, idx)).join("\n");
+      try {
+        await copyText(txt);
+        outputBox.textContent = "Copiado(s) " + aptas.length + " APTO(S) 😊:\n\n" + txt;
+      } catch (err) {
+        outputBox.textContent = "[ERRO AO COPIAR] " + err.message;
+      }
+    });
+
+    btnCopyAll.addEventListener("click", async () => {
+      const txt = outputBox.textContent || "";
+      if (!txt.trim()) {
+        outputBox.textContent = "[AVISO] Nada para copiar.";
+        return;
+      }
+      try {
+        await copyText(txt);
+        outputBox.textContent = txt + "\n\n[COPIADO]";
+      } catch (err) {
+        outputBox.textContent = "[ERRO AO COPIAR] " + err.message;
+      }
+    });
+
+    btnClear.addEventListener("click", () => {
+      batchInput.value = "";
+      lastResults = [];
+      setStats(0, 0, 0);
+      updateCounter();
+      outputBox.textContent = "Limpo. Pronto para verificar.";
+    });
+
+    updateCounter();
+    checkHealth();
+  </script>
+</body>
+</html>`;
+}
+
+app.get("*", (req, res) => {
+  res.setHeader("Content-Type", "text/html; charset=utf-8");
+  res.send(renderTerminalHtml());
+});
+
+if (require.main === module) {
+  app.listen(PORT, () => {
+    console.log(`Nexus Terminal ADM rodando na porta ${PORT}`);
+  });
+}
+
+module.exports = (req, res) => app(req, res);
