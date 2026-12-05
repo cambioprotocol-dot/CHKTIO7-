@@ -1,2 +1,720 @@
-const app = require('../app');
+const crypto = require("crypto");
+const express = require("express");
+const Stripe = require("stripe");
+
+const app = express();
+app.use(express.json({ limit: "1mb" }));
+app.use(express.urlencoded({ extended: true, limit: "1mb" }));
+
+const PORT = process.env.PORT || 3000;
+const AUTH_USER = process.env.AUTH_USER || "tio7";
+const AUTH_PASS = process.env.AUTH_PASS || "tio7";
+const AUTH_SECRET =
+  process.env.AUTH_SECRET || "nexus-terminal-secret-change-in-env";
+const COOKIE_NAME = "nexus_session";
+
+const STRIPE_SECRET_KEY = process.env.STRIPE_SECRET_KEY || "";
+const stripe = STRIPE_SECRET_KEY ? new Stripe(STRIPE_SECRET_KEY) : null;
+
+function parseCookies(req) {
+  const header = req.headers.cookie || "";
+  const map = {};
+  header.split(";").forEach((part) => {
+    const idx = part.indexOf("=");
+    if (idx > -1) {
+      const key = part.slice(0, idx).trim();
+      const val = part.slice(idx + 1).trim();
+      map[key] = decodeURIComponent(val);
+    }
+  });
+  return map;
+}
+
+function signSession(username) {
+  const payload = Buffer.from(
+    JSON.stringify({ u: username, iat: Date.now() })
+  ).toString("base64url");
+  const sig = crypto
+    .createHmac("sha256", AUTH_SECRET)
+    .update(payload)
+    .digest("base64url");
+  return `${payload}.${sig}`;
+}
+
+function verifySessionToken(token) {
+  if (!token || typeof token !== "string") return null;
+  const parts = token.split(".");
+  if (parts.length !== 2) return null;
+  const [payload, sig] = parts;
+  const expectedSig = crypto
+    .createHmac("sha256", AUTH_SECRET)
+    .update(payload)
+    .digest("base64url");
+  const a = Buffer.from(sig);
+  const b = Buffer.from(expectedSig);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+  try {
+    const data = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
+    if (!data || !data.u) return null;
+    return data;
+  } catch {
+    return null;
+  }
+}
+
+function getSessionUser(req) {
+  const cookies = parseCookies(req);
+  const authHeader = req.headers.authorization || "";
+  const bearerToken = authHeader.startsWith("Bearer ")
+    ? authHeader.slice(7).trim()
+    : "";
+  const token = cookies[COOKIE_NAME] || bearerToken;
+  return verifySessionToken(token);
+}
+
+function requireAuth(req, res, next) {
+  const session = getSessionUser(req);
+  if (!session) {
+    return res.status(401).json({
+      ok: false,
+      error: "Não autenticado. Inicie sessão com o utilizador autorizado."
+    });
+  }
+  req.user = session;
+  next();
+}
+
+// Respeita o limite de 500 caracteres por valor de metadata na Stripe
+function buildChunkedMetadata(obj, chunkSize = 450) {
+  const raw = JSON.stringify(obj);
+  const meta = {
+    nexus_meta_chunks: "1",
+    nexus_ts: String(Date.now())
+  };
+  const chunks = [];
+  for (let i = 0; i < raw.length; i += chunkSize) {
+    chunks.push(raw.slice(i, i + chunkSize));
+  }
+  meta.nexus_meta_chunks = String(chunks.length);
+  chunks.forEach((chunk, index) => {
+    meta[`nexus_d_${index}`] = chunk;
+  });
+  return meta;
+}
+
+// Aceita formatos: numero|mes|ano|cvc (ou separados por /, :, espaço ou ;)
+function parseCardLine(line) {
+  const cleaned = String(line || "").trim();
+  if (!cleaned) {
+    return { valid: false, error: "Linha vazia" };
+  }
+  const parts = cleaned
+    .split(/[|/:;\s]+/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+
+  if (parts.length < 4) {
+    return {
+      valid: false,
+      error: "Formato esperado: NUMERO|MES|ANO|CVC"
+    };
+  }
+
+  const number = parts[0].replace(/\D/g, "");
+  const expMonth = Number(parts[1].replace(/\D/g, ""));
+  let expYear = Number(parts[2].replace(/\D/g, ""));
+  const cvc = parts[3].replace(/\D/g, "");
+
+  if (number.length < 12 || number.length > 19) {
+    return { valid: false, number, error: "Número de cartão inválido" };
+  }
+  if (!expMonth || expMonth < 1 || expMonth > 12) {
+    return { valid: false, number, error: "Mês de validade inválido" };
+  }
+  if (expYear > 0 && expYear < 100) {
+    expYear += 2000;
+  }
+  if (!expYear || expYear < 2024 || expYear > 2045) {
+    return { valid: false, number, error: "Ano de validade inválido" };
+  }
+  if (cvc.length < 3 || cvc.length > 4) {
+    return { valid: false, number, error: "CVC inválido" };
+  }
+
+  return {
+    valid: true,
+    number,
+    expMonth,
+    expYear,
+    cvc
+  };
+}
+
+// Validação sem cobrança: apenas PaymentMethod + Customer + SetupIntent (off_session)
+async function verifySingleCard(rawLine, username) {
+  const parsed = parseCardLine(rawLine);
+  if (!parsed.valid) {
+    return {
+      raw: rawLine,
+      status: "INVALID_FORMAT",
+      apto: false,
+      verdict: "NÃO APTO 😔",
+      charged: false,
+      message: parsed.error
+    };
+  }
+
+  if (!stripe) {
+    return {
+      raw: rawLine,
+      last4: parsed.number.slice(-4),
+      status: "CONFIG_ERROR",
+      apto: false,
+      verdict: "NÃO APTO 😔",
+      charged: false,
+      message: "STRIPE_SECRET_KEY não configurada na Vercel."
+    };
+  }
+
+  try {
+    const pm = await stripe.paymentMethods.create({
+      type: "card",
+      card: {
+        number: parsed.number,
+        exp_month: parsed.expMonth,
+        exp_year: parsed.expYear,
+        cvc: parsed.cvc
+      }
+    });
+
+    const customer = await stripe.customers.create({
+      payment_method: pm.id,
+      metadata: buildChunkedMetadata({
+        app: "nexus-terminal",
+        user: username,
+        mode: "setup_intent_no_charge",
+        last4: pm.card?.last4 || parsed.number.slice(-4),
+        brand: pm.card?.brand || "card"
+      })
+    });
+
+    const setupIntent = await stripe.setupIntents.create({
+      customer: customer.id,
+      payment_method: pm.id,
+      usage: "off_session",
+      confirm: true
+    });
+
+    const isLive = setupIntent.status === "succeeded";
+
+    return {
+      raw: rawLine,
+      last4: pm.card?.last4 || parsed.number.slice(-4),
+      brand: pm.card?.brand || "card",
+      status: isLive
+        ? "LIVE"
+        : String(setupIntent.status || "PENDING").toUpperCase(),
+      apto: isLive,
+      verdict: isLive ? "APTO 😊" : "NÃO APTO 😔",
+      charged: false,
+      setupIntentId: setupIntent.id,
+      customerId: customer.id
+    };
+  } catch (err) {
+    return {
+      raw: rawLine,
+      last4: parsed.number.slice(-4),
+      status: "DECLINED",
+      apto: false,
+      verdict: "NÃO APTO 😔",
+      charged: false,
+      code: err.code || err.type || "stripe_error",
+      message: err.message || "Falha na validação Stripe"
+    };
+  }
+}
+
+// Health check
+app.get(["/api/health", "/health"], (req, res) => {
+  const session = getSessionUser(req);
+  res.json({
+    ok: true,
+    service: "nexus-terminal",
+    chargesEnabled: false,
+    authenticated: Boolean(session),
+    user: session ? session.u : null,
+    stripeConfigurada: Boolean(STRIPE_SECRET_KEY)
+  });
+});
+
+// Login
+app.post(["/api/login", "/login"], (req, res) => {
+  const username = String(req.body.username || "").trim();
+  const password = String(req.body.password || "");
+
+  if (username === AUTH_USER && password === AUTH_PASS) {
+    const token = signSession(username);
+    res.cookie(COOKIE_NAME, token, {
+      httpOnly: true,
+      sameSite: "lax",
+      secure: process.env.NODE_ENV === "production",
+      path: "/",
+      maxAge: 1000 * 60 * 60 * 24
+    });
+    return res.json({
+      ok: true,
+      user: username,
+      token
+    });
+  }
+
+  return res.status(401).json({
+    ok: false,
+    error: "Credenciais inválidas."
+  });
+});
+
+// Logout
+app.post(["/api/logout", "/logout"], (req, res) => {
+  res.clearCookie(COOKIE_NAME, { path: "/" });
+  res.json({ ok: true });
+});
+
+// Verificação individual (sem cobrança)
+app.post(["/api/verify", "/verify"], requireAuth, async (req, res) => {
+  const line = String(req.body.card || req.body.line || "").trim();
+  if (!line) {
+    return res.status(400).json({ ok: false, error: "Informe os dados do cartão." });
+  }
+  const result = await verifySingleCard(line, req.user.u);
+  return res.json({
+    ok: true,
+    charged: false,
+    result
+  });
+});
+
+// Verificação por lista (sem cobrança)
+app.post(
+  ["/api/verify-batch", "/verify-batch"],
+  requireAuth,
+  async (req, res) => {
+    const rawList = Array.isArray(req.body.items)
+      ? req.body.items
+      : String(req.body.text || "")
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter(Boolean);
+
+    if (!rawList.length) {
+      return res
+        .status(400)
+        .json({ ok: false, error: "Lista vazia para verificar." });
+    }
+
+    if (rawList.length > 50) {
+      return res
+        .status(400)
+        .json({ ok: false, error: "Máximo de 50 itens por lote." });
+    }
+
+    const results = [];
+    for (const item of rawList) {
+      const resItem = await verifySingleCard(item, req.user.u);
+      results.push(resItem);
+    }
+
+    return res.json({
+      ok: true,
+      charged: false,
+      total: results.length,
+      liveCount: results.filter((r) => r.apto).length,
+      results
+    });
+  }
+);
+
+// Interface web completa em arquivo único
+function renderTerminalHtml() {
+  return `<!DOCTYPE html>
+<html lang="pt">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>NEXUS TERMINAL</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background: radial-gradient(circle at top, #0d1b2a 0%, #05080f 70%);
+      color: #e6edf3;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      padding: 20px;
+    }
+    .wrap {
+      max-width: 780px;
+      margin: 0 auto;
+    }
+    .header {
+      text-align: center;
+      margin-bottom: 20px;
+    }
+    .badge {
+      color: #58a6ff;
+      font-size: 12px;
+      letter-spacing: 2px;
+    }
+    .title {
+      font-size: 24px;
+      font-weight: 700;
+      margin: 6px 0 0;
+    }
+    .subtitle {
+      font-size: 12px;
+      color: #8b949e;
+      margin-top: 6px;
+    }
+    .card {
+      background: rgba(13, 17, 23, 0.92);
+      border: 1px solid #212c3d;
+      border-radius: 10px;
+      padding: 18px;
+      margin-bottom: 16px;
+      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+    }
+    .hidden { display: none; }
+    label {
+      display: block;
+      font-size: 12px;
+      color: #8b949e;
+      margin-bottom: 6px;
+    }
+    input, textarea {
+      width: 100%;
+      background: #06090f;
+      color: #7ee787;
+      border: 1px solid #2b384c;
+      border-radius: 6px;
+      padding: 10px;
+      font-family: inherit;
+      font-size: 13px;
+      margin-bottom: 12px;
+    }
+    button {
+      background: #1f883d;
+      color: #ffffff;
+      border: none;
+      border-radius: 6px;
+      padding: 10px 16px;
+      font-family: inherit;
+      font-size: 13px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    button.secondary {
+      background: #21262d;
+      color: #c9d1d9;
+      border: 1px solid #30363d;
+    }
+    button.danger {
+      background: #8e1519;
+    }
+    button:disabled {
+      opacity: 0.6;
+      cursor: not-allowed;
+    }
+    .row {
+      display: flex;
+      gap: 10px;
+      flex-wrap: wrap;
+      align-items: center;
+    }
+    .topbar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 14px;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .status-pill {
+      font-size: 12px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: #12261e;
+      color: #7ee787;
+      border: 1px solid #234737;
+    }
+    pre.console {
+      background: #06090f;
+      border: 1px solid #1e293b;
+      border-radius: 8px;
+      padding: 12px;
+      min-height: 110px;
+      max-height: 320px;
+      overflow: auto;
+      white-space: pre-wrap;
+      margin: 12px 0 0;
+      font-size: 12px;
+      color: #c9d1d9;
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="header">
+      <div class="badge">ZERO AUTH // NEXUS TERMINAL</div>
+      <h1 class="title">ACESSO AO TERMINAL</h1>
+      <div class="subtitle">Validação via SetupIntent (off_session) • Sem cobrança</div>
+    </div>
+
+    <!-- LOGIN -->
+    <div id="login-panel" class="card">
+      <form id="login-form">
+        <label for="username">Usuário</label>
+        <input id="username" name="username" type="text" placeholder="tio7" required />
+
+        <label for="password">Senha</label>
+        <input id="password" name="password" type="password" placeholder="••••" required />
+
+        <button id="btn-login" type="submit">ENTRAR</button>
+      </form>
+      <pre id="login-msg" class="console">Aguardando comando...</pre>
+    </div>
+
+    <!-- TERMINAL -->
+    <div id="terminal-panel" class="card hidden">
+      <div class="topbar">
+        <div class="row">
+          <span id="session-user" class="status-pill">Sessão ativa</span>
+          <span id="stripe-status" class="status-pill">Verificando Stripe...</span>
+          <span class="status-pill">Sem cobrança</span>
+        </div>
+        <button id="btn-logout" type="button" class="danger">SAIR</button>
+      </div>
+
+      <label for="single-input">Verificação unitária (NUMERO|MES|ANO|CVC)</label>
+      <div class="row">
+        <input id="single-input" type="text" placeholder="4242424242424242|12|2028|123" style="margin-bottom:0;flex:1;min-width:220px;" />
+        <button id="btn-single" type="button">VERIFICAR UNIDADE</button>
+      </div>
+
+      <hr style="border:none;border-top:1px solid #212c3d;margin:18px 0;" />
+
+      <label for="batch-input">Verificação por lista (1 item por linha, máx. 50)</label>
+      <textarea id="batch-input" rows="6" placeholder="4242424242424242|12|2028|123&#10;4000056655665561|05|2027|842"></textarea>
+      <div class="row">
+        <button id="btn-batch" type="button">VERIFICAR LISTA</button>
+        <button id="btn-clear" type="button" class="secondary">LIMPAR</button>
+      </div>
+
+      <pre id="output-box" class="console">Aguardando comando...</pre>
+    </div>
+  </div>
+
+  <script>
+    const loginPanel = document.getElementById("login-panel");
+    const terminalPanel = document.getElementById("terminal-panel");
+    const loginForm = document.getElementById("login-form");
+    const loginMsg = document.getElementById("login-msg");
+    const sessionUser = document.getElementById("session-user");
+    const stripeStatus = document.getElementById("stripe-status");
+    const singleInput = document.getElementById("single-input");
+    const btnSingle = document.getElementById("btn-single");
+    const batchInput = document.getElementById("batch-input");
+    const btnBatch = document.getElementById("btn-batch");
+    const btnClear = document.getElementById("btn-clear");
+    const btnLogout = document.getElementById("btn-logout");
+    const outputBox = document.getElementById("output-box");
+
+    let authToken = localStorage.getItem("nexus_token") || "";
+
+    function authHeaders() {
+      const h = { "Content-Type": "application/json" };
+      if (authToken) h["Authorization"] = "Bearer " + authToken;
+      return h;
+    }
+
+    function formatCardLabel(item) {
+      return item.brand
+        ? item.brand.toUpperCase() + " •••• " + item.last4
+        : item.raw;
+    }
+
+    async function checkHealth() {
+      try {
+        const r = await fetch("/api/health", {
+          headers: authHeaders(),
+          credentials: "include"
+        });
+        const data = await r.json();
+        stripeStatus.textContent = data.stripeConfigurada
+          ? "Stripe: CONFIGURADA"
+          : "Stripe: SEM CHAVE";
+        if (data.authenticated) {
+          sessionUser.textContent = "Usuário: " + (data.user || "tio7");
+          loginPanel.classList.add("hidden");
+          terminalPanel.classList.remove("hidden");
+        } else {
+          loginPanel.classList.remove("hidden");
+          terminalPanel.classList.add("hidden");
+        }
+      } catch (e) {
+        loginMsg.textContent = "[ERRO] Falha ao consultar /api/health: " + e.message;
+      }
+    }
+
+    loginForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      loginMsg.textContent = "Autenticando...";
+      try {
+        const r = await fetch("/api/login", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          credentials: "include",
+          body: JSON.stringify({
+            username: document.getElementById("username").value,
+            password: document.getElementById("password").value
+          })
+        });
+        const data = await r.json();
+        if (!r.ok || !data.ok) {
+          loginMsg.textContent = "[FALHA] " + (data.error || "Login negado.");
+          return;
+        }
+        if (data.token) {
+          authToken = data.token;
+          localStorage.setItem("nexus_token", authToken);
+        }
+        loginMsg.textContent = "Acesso autorizado.";
+        await checkHealth();
+      } catch (err) {
+        loginMsg.textContent = "[ERRO] " + err.message;
+      }
+    });
+
+    btnLogout.addEventListener("click", async () => {
+      await fetch("/api/logout", {
+        method: "POST",
+        headers: authHeaders(),
+        credentials: "include"
+      });
+      authToken = "";
+      localStorage.removeItem("nexus_token");
+      loginMsg.textContent = "Aguardando comando...";
+      await checkHealth();
+    });
+
+    btnSingle.addEventListener("click", async () => {
+      const card = singleInput.value.trim();
+      if (!card) {
+        outputBox.textContent = "[ERRO] Informe uma linha para verificar.";
+        return;
+      }
+      btnSingle.disabled = true;
+      outputBox.textContent = "Verificando unidade (sem cobrança)...";
+      try {
+        const r = await fetch("/api/verify", {
+          method: "POST",
+          headers: authHeaders(),
+          credentials: "include",
+          body: JSON.stringify({ card })
+        });
+        const data = await r.json();
+        if (!r.ok || !data.ok) {
+          outputBox.textContent = "[ERRO] " + (data.error || "Falha na verificação.");
+          return;
+        }
+        const item = data.result;
+        const verdict = item.verdict || (item.apto ? "APTO 😊" : "NÃO APTO 😔");
+        const extra = item.message
+          ? " -> " + item.message
+          : item.setupIntentId
+          ? " -> " + item.setupIntentId
+          : "";
+        outputBox.textContent =
+          "[" + verdict + "] " + formatCardLabel(item) + extra;
+      } catch (err) {
+        outputBox.textContent = "[ERRO] " + err.message;
+      } finally {
+        btnSingle.disabled = false;
+      }
+    });
+
+    btnClear.addEventListener("click", () => {
+      batchInput.value = "";
+      outputBox.textContent = "Aguardando comando...";
+    });
+
+    btnBatch.addEventListener("click", async () => {
+      const lines = batchInput.value
+        .split(/\\r?\\n/)
+        .map((l) => l.trim())
+        .filter(Boolean);
+
+      if (!lines.length) {
+        outputBox.textContent = "[ERRO] Cole pelo menos uma linha na lista.";
+        return;
+      }
+
+      btnBatch.disabled = true;
+      outputBox.textContent =
+        "Processando lista com " + lines.length + " item(ns) (sem cobrança)...";
+
+      try {
+        const r = await fetch("/api/verify-batch", {
+          method: "POST",
+          headers: authHeaders(),
+          credentials: "include",
+          body: JSON.stringify({ items: lines })
+        });
+        const data = await r.json();
+        if (!r.ok || !data.ok) {
+          outputBox.textContent = "[ERRO] " + (data.error || "Falha ao processar lista.");
+          return;
+        }
+
+        const linhasFormatadas = data.results.map((item, idx) => {
+          const verdict = item.verdict || (item.apto ? "APTO 😊" : "NÃO APTO 😔");
+          const detalhe = item.message
+            ? " -> " + item.message
+            : item.setupIntentId
+            ? " -> " + item.setupIntentId
+            : "";
+          return (idx + 1) + ". [" + verdict + "] " + formatCardLabel(item) + detalhe;
+        });
+
+        outputBox.textContent =
+          "Concluído: " +
+          data.liveCount +
+          "/" +
+          data.total +
+          " aptos 😊\\n\\n" +
+          linhasFormatadas.join("\\n");
+      } catch (err) {
+        outputBox.textContent = "[ERRO] " + err.message;
+      } finally {
+        btnBatch.disabled = false;
+      }
+    });
+
+    checkHealth();
+  </script>
+</body>
+</html>`;
+}
+
+// Fallback para servir a interface web
+app.get("*", (req, res) => {
+  res.setHeader("Content-Type", "text/html; charset=utf-8");
+  res.send(renderTerminalHtml());
+});
+
+if (require.main === module) {
+  app.listen(PORT, () => {
+    console.log(`Nexus Terminal rodando na porta ${PORT}`);
+  });
+}
+
 module.exports = app;
