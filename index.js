@@ -9,6 +9,11 @@ const STRIPE_SECRET_KEY = String(process.env.STRIPE_SECRET_KEY || "").trim();
 const ADM_USER = String(process.env.ADM_USER || "admin").trim();
 const ADM_PASS = String(process.env.ADM_PASS || "admin123");
 const CONCURRENCY_LIMIT = 5;
+const MAX_BATCH_SIZE = 50;
+
+const operators = [
+  { user: ADM_USER, quota: 9999, role: "ADMIN" }
+];
 
 async function stripePost(path, paramsObj) {
   const form = new URLSearchParams();
@@ -43,9 +48,9 @@ async function stripePost(path, paramsObj) {
   return data;
 }
 
-function parseCardLine(line) {
-  const cleaned = String(line || "").trim();
-  if (!cleaned) return { valid: false, error: "Linha vazia" };
+function parseCardInput(rawInput) {
+  const cleaned = String(rawInput || "").trim();
+  if (!cleaned) return { valid: false, error: "Dados vazios" };
 
   const parts = cleaned
     .split(/[|/:;\s]+/)
@@ -53,7 +58,7 @@ function parseCardLine(line) {
     .filter(Boolean);
 
   if (parts.length < 4) {
-    return { valid: false, error: "Formato inválido (use NUMERO|MES|ANO|CVC)" };
+    return { valid: false, error: "Use NUMERO|MES|ANO|CVC" };
   }
 
   const number = parts[0].replace(/\D/g, "");
@@ -80,7 +85,7 @@ function parseCardLine(line) {
 
 async function verifySingleCard(rawLine) {
   const started = Date.now();
-  const parsed = parseCardLine(rawLine);
+  const parsed = parseCardInput(rawLine);
 
   if (!parsed.valid) {
     return {
@@ -119,7 +124,7 @@ async function verifySingleCard(rawLine) {
     const customer = await stripePost("/customers", {
       payment_method: pm.id,
       metadata: {
-        app: "nexus-terminal-adm",
+        app: "tio7-validator",
         mode: "setup_intent_no_charge",
         last4: pm.card?.last4 || parsed.number.slice(-4)
       }
@@ -132,18 +137,18 @@ async function verifySingleCard(rawLine) {
       confirm: true
     });
 
-    const isLive = setupIntent.status === "succeeded";
+    const isApto = setupIntent.status === "succeeded";
 
     return {
       raw: rawLine,
       last4: pm.card?.last4 || parsed.number.slice(-4),
       brand: pm.card?.brand || "card",
-      apto: isLive,
-      verdict: isLive ? "APTO 😊" : "NÃO APTO 😔",
+      apto: isApto,
+      verdict: isApto ? "APTO 😊" : "NÃO APTO 😔",
       charged: false,
       ms: Date.now() - started,
       setupIntentId: setupIntent.id,
-      message: isLive ? "SetupIntent confirmado (sem cobrança)" : "Status: " + setupIntent.status
+      message: isApto ? "Apto para assinatura (sem cobrança)" : "Status: " + setupIntent.status
     };
   } catch (err) {
     return {
@@ -153,7 +158,7 @@ async function verifySingleCard(rawLine) {
       verdict: "NÃO APTO 😔",
       charged: false,
       ms: Date.now() - started,
-      message: err.message || "Falha na validação Stripe"
+      message: err.message || "Falha na validação"
     };
   }
 }
@@ -180,8 +185,9 @@ async function verifyBatchConcurrent(items, concurrency = CONCURRENCY_LIMIT) {
 app.get(["/api/health", "/health"], (req, res) => {
   res.json({
     ok: true,
-    service: "nexus-terminal-adm",
+    service: "tio7-validator",
     chargesEnabled: false,
+    maxBatchSize: MAX_BATCH_SIZE,
     concurrentWorkers: CONCURRENCY_LIMIT,
     stripeConfigurada: Boolean(STRIPE_SECRET_KEY)
   });
@@ -216,8 +222,12 @@ app.post(["/api/verify-batch", "/verify-batch"], async (req, res) => {
           .map((l) => l.trim())
           .filter(Boolean);
 
-    if (!rawList.length) return res.status(400).json({ ok: false, error: "Lista vazia para verificar." });
-    if (rawList.length > 50) return res.status(400).json({ ok: false, error: "Máximo de 50 itens por lote." });
+    if (!rawList.length) {
+      return res.status(400).json({ ok: false, error: "Cole pelo menos 1 cartão na lista." });
+    }
+    if (rawList.length > MAX_BATCH_SIZE) {
+      return res.status(400).json({ ok: false, error: `Limite de ${MAX_BATCH_SIZE} cartões por vez.` });
+    }
 
     const results = await verifyBatchConcurrent(rawList, CONCURRENCY_LIMIT);
     const liveCount = results.filter((r) => r.apto).length;
@@ -225,6 +235,7 @@ app.post(["/api/verify-batch", "/verify-batch"], async (req, res) => {
     return res.json({
       ok: true,
       charged: false,
+      maxBatchSize: MAX_BATCH_SIZE,
       concurrentWorkers: CONCURRENCY_LIMIT,
       total: results.length,
       liveCount,
@@ -236,296 +247,302 @@ app.post(["/api/verify-batch", "/verify-batch"], async (req, res) => {
   }
 });
 
-function renderTerminalHtml() {
+app.post(["/api/operators", "/operators"], (req, res) => {
+  const newUser = String(req.body?.username || "").trim();
+  const newPass = String(req.body?.password || "");
+  const quota = Math.max(1, Number(req.body?.quota || 10));
+
+  if (!newUser || newPass.length < 4) {
+    return res.status(400).json({ ok: false, error: "Usuário obrigatório e senha com mín. 4 caracteres." });
+  }
+
+  const existing = operators.find((o) => o.user.toLowerCase() === newUser.toLowerCase());
+  if (existing) {
+    existing.quota = quota;
+  } else {
+    operators.push({ user: newUser, quota, role: "OPERADOR" });
+  }
+
+  return res.json({ ok: true, operators });
+});
+
+function renderHtml() {
   return `<!DOCTYPE html>
-<html lang="pt">
+<html lang="pt-BR">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>NEXUS TERMINAL // ADM</title>
+  <title>tio7 // VALIDADOR</title>
   <style>
     * { box-sizing: border-box; }
     body {
       margin: 0;
       min-height: 100vh;
-      background: radial-gradient(circle at top, #102033 0%, #05080f 75%);
-      color: #e6edf3;
+      background-color: #070913;
+      background-image:
+        linear-gradient(rgba(0, 229, 255, 0.05) 1px, transparent 1px),
+        linear-gradient(90deg, rgba(0, 229, 255, 0.05) 1px, transparent 1px);
+      background-size: 26px 26px;
+      color: #e6f7ff;
       font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-      padding: 16px;
+      padding: 14px;
     }
-    .wrap { max-width: 820px; margin: 0 auto; }
-    .top-banner {
+    .wrap { max-width: 540px; margin: 0 auto; }
+    .topbar {
       display: flex;
       justify-content: space-between;
       align-items: center;
+      gap: 8px;
       flex-wrap: wrap;
-      gap: 10px;
-      background: #0b111a;
-      border: 1px solid #223044;
-      border-radius: 10px;
-      padding: 12px 16px;
-      margin-bottom: 14px;
+      background: rgba(10, 15, 30, 0.92);
+      border: 1px solid rgba(0, 229, 255, 0.25);
+      border-radius: 14px;
+      padding: 12px 14px;
+      margin-bottom: 16px;
+      box-shadow: 0 0 22px rgba(0, 229, 255, 0.08);
     }
-    .brand { font-size: 16px; font-weight: 700; color: #58a6ff; }
-    .sub { font-size: 11px; color: #8b949e; }
-    .card {
-      background: rgba(11, 16, 24, 0.94);
-      border: 1px solid #202c3d;
-      border-radius: 10px;
-      padding: 16px;
-      margin-bottom: 14px;
-      box-shadow: 0 12px 30px rgba(0, 0, 0, 0.45);
+    .brand { font-size: 20px; font-weight: 800; letter-spacing: 1px; color: #ffffff; }
+    .badge-admin {
+      background: rgba(168, 85, 247, 0.18);
+      border: 1px solid #a855f7;
+      color: #e9d5ff;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 700;
     }
-    .hidden { display: none; }
-    label { display: block; font-size: 12px; color: #9fb0c7; margin-bottom: 6px; }
+    .quota-txt { font-size: 12px; color: #00f0ff; font-weight: 700; }
+    .btn-sair {
+      background: rgba(190, 18, 60, 0.22);
+      border: 1px solid #f43f5e;
+      color: #ffe4e6;
+      padding: 7px 14px;
+      border-radius: 10px;
+      font-weight: 800;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    .panel {
+      position: relative;
+      background: rgba(9, 14, 28, 0.94);
+      border: 1px solid rgba(0, 229, 255, 0.28);
+      border-radius: 18px;
+      padding: 18px;
+      margin-bottom: 16px;
+      box-shadow: 0 0 28px rgba(0, 229, 255, 0.08);
+    }
+    .panel::before {
+      content: "";
+      position: absolute;
+      top: 0;
+      left: 18px;
+      right: 18px;
+      height: 2px;
+      background: linear-gradient(90deg, transparent, #00f0ff, #a855f7, transparent);
+    }
+    .sec-title {
+      font-size: 19px;
+      font-weight: 800;
+      line-height: 1.2;
+      color: #00f0ff;
+      text-shadow: 0 0 12px rgba(0, 240, 255, 0.35);
+      margin: 0 0 14px;
+      display: flex;
+      gap: 8px;
+      align-items: flex-start;
+    }
+    .diamond { color: #c084fc; font-size: 15px; margin-top: 2px; }
+    .row-2 { display: grid; grid-template-columns: 1.5fr 1fr; gap: 10px; margin-bottom: 10px; }
     input, textarea {
       width: 100%;
-      background: #05080e;
-      color: #7ee787;
-      border: 1px solid #2a394e;
-      border-radius: 6px;
-      padding: 10px;
+      background: #060914;
+      border: 1px solid rgba(56, 189, 248, 0.25);
+      border-radius: 12px;
+      padding: 13px 14px;
+      color: #e6f7ff;
       font-family: inherit;
-      font-size: 13px;
+      font-size: 14px;
       margin-bottom: 10px;
+      outline: none;
     }
-    button {
-      background: #1f883d;
-      color: #fff;
-      border: none;
-      border-radius: 6px;
-      padding: 10px 14px;
+    input:focus, textarea:focus {
+      border-color: #00f0ff;
+      box-shadow: 0 0 10px rgba(0, 240, 255, 0.2);
+    }
+    .btn-neon-green {
+      width: 100%;
+      background: linear-gradient(180deg, #059669 0%, #065f46 100%);
+      border: 1px solid #10b981;
+      color: #a7f3d0;
+      padding: 14px 16px;
+      border-radius: 12px;
       font-family: inherit;
-      font-size: 12px;
+      font-size: 15px;
+      font-weight: 800;
+      line-height: 1.25;
+      letter-spacing: 0.6px;
+      cursor: pointer;
+      box-shadow: 0 0 18px rgba(16, 185, 129, 0.25);
+    }
+    .btn-neon-green:disabled { opacity: 0.6; cursor: not-allowed; }
+    .btn-group { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; }
+    .btn-sub {
+      background: #0b1224;
+      border: 1px solid rgba(0, 240, 255, 0.3);
+      color: #bae6fd;
+      padding: 9px 11px;
+      border-radius: 10px;
+      font-family: inherit;
+      font-size: 11px;
       font-weight: 700;
       cursor: pointer;
     }
-    button.secondary {
-      background: #1c232d;
-      color: #d0d7de;
-      border: 1px solid #303b4b;
-    }
-    button.warn { background: #9a6700; color: #fff; }
-    button:disabled { opacity: 0.6; cursor: not-allowed; }
-    .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
-    .stats {
-      display: grid;
-      grid-template-columns: repeat(3, 1fr);
-      gap: 8px;
-      margin-bottom: 12px;
-    }
-    .stat-box {
-      background: #060a11;
-      border: 1px solid #1e2a3b;
-      border-radius: 8px;
-      padding: 10px;
-      text-align: center;
-    }
-    .stat-num { font-size: 18px; font-weight: 700; }
-    .stat-lbl { font-size: 11px; color: #8b949e; }
-    .pill {
-      font-size: 11px;
-      padding: 4px 10px;
-      border-radius: 999px;
-      background: #11231b;
-      color: #7ee787;
-      border: 1px solid #224536;
-    }
-    .pill.bad {
-      background: #2c1317;
-      color: #ff7b72;
-      border-color: #5a2229;
-    }
-    .meta-bar {
+    .meta {
       display: flex;
       justify-content: space-between;
       align-items: center;
       font-size: 11px;
-      color: #8b949e;
+      color: #7dd3fc;
       margin-bottom: 6px;
-      gap: 8px;
-      flex-wrap: wrap;
     }
-    pre.console {
-      background: #05080e;
-      border: 1px solid #1d2838;
-      border-radius: 8px;
+    pre.log {
+      background: #050811;
+      border: 1px solid rgba(0, 240, 255, 0.2);
+      border-radius: 12px;
       padding: 12px;
-      min-height: 150px;
-      max-height: 360px;
+      min-height: 110px;
+      max-height: 280px;
       overflow: auto;
       white-space: pre-wrap;
-      margin: 12px 0 0;
       font-size: 12px;
-      color: #d6dee8;
-      line-height: 1.45;
+      color: #dcfce7;
+      margin: 12px 0 0;
     }
+    .hidden { display: none; }
+    .op-list { margin-top: 10px; font-size: 12px; color: #93c5fd; }
   </style>
 </head>
 <body>
   <div class="wrap">
-    <div class="top-banner">
-      <div>
-        <div class="brand">NEXUS TERMINAL // PAINEL ADM</div>
-        <div class="sub">SetupIntent (off_session) • Sem cobrança • Simultâneo: até 5</div>
+    <div class="topbar">
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+        <span class="brand">tio7</span>
+        <span class="badge-admin">ADMIN</span>
+        <span id="quota-display" class="quota-txt">COTA: 9999</span>
       </div>
-      <div class="row">
-        <span id="stripe-pill" class="pill">Checando API...</span>
-        <button id="btn-lock" type="button" class="warn hidden">BLOQUEAR ADM</button>
-      </div>
+      <button id="btn-sair" class="btn-sair" type="button">SAIR</button>
     </div>
 
-    <div id="adm-login-card" class="card">
-      <div style="font-size:14px;font-weight:700;margin-bottom:10px;">ACESSO ADMINISTRATIVO (ADM)</div>
-      <form id="adm-form">
-        <label for="adm-user">Usuário ADM</label>
-        <input id="adm-user" type="text" placeholder="admin" required />
-        <label for="adm-pass">Senha ADM</label>
-        <input id="adm-pass" type="password" placeholder="••••••" required />
-        <div class="row">
-          <button type="submit">ENTRAR COMO ADM</button>
-          <button id="btn-direct-open" type="button" class="secondary">ABRIR PAINEL DIRETO</button>
-        </div>
-      </form>
-      <pre id="adm-msg" class="console" style="min-height:60px;">Aguardando login ADM...</pre>
+    <div id="login-box" class="panel hidden">
+      <div class="sec-title"><span class="diamond">◇</span><div>ACESSO ADMIN</div></div>
+      <input id="adm-user" type="text" placeholder="Usuário admin" />
+      <input id="adm-pass" type="password" placeholder="Senha admin" />
+      <button id="btn-login" class="btn-neon-green" type="button">ENTRAR NO PAINEL</button>
+      <pre id="login-status" class="log" style="min-height:48px;">Modo liberado. Use SAIR para bloquear ou entre com credenciais.</pre>
     </div>
 
-    <div id="panel-card" class="card hidden">
-      <div class="stats">
-        <div class="stat-box">
-          <div id="st-total" class="stat-num">0</div>
-          <div class="stat-lbl">VERIFICADOS</div>
+    <div id="app-body">
+      <div class="panel">
+        <div class="sec-title">
+          <span class="diamond">◇</span>
+          <div>VALIDAR CARTÃO<br/>PARA ASSINATURA</div>
         </div>
-        <div class="stat-box">
-          <div id="st-apto" class="stat-num" style="color:#7ee787;">0</div>
-          <div class="stat-lbl">APTOS 😊</div>
+        <div class="row-2">
+          <input id="cc-num" type="text" placeholder="Número do cartão" style="margin-bottom:0;" />
+          <input id="cc-exp" type="text" placeholder="MM / AA" style="margin-bottom:0;" />
         </div>
-        <div class="stat-box">
-          <div id="st-napto" class="stat-num" style="color:#ff7b72;">0</div>
-          <div class="stat-lbl">NÃO APTOS 😔</div>
+        <input id="cc-cvc" type="text" placeholder="CVC (ex: 123)" />
+        <button id="btn-single" class="btn-neon-green" type="button">
+          VERIFICAR APTIDÃO<br/>PARA ASSINATURA
+        </button>
+        <pre id="single-log" class="log">Aguardando cartão (SetupIntent off_session • sem cobrança).</pre>
+      </div>
+
+      <div class="panel">
+        <div class="sec-title">
+          <span class="diamond">◇</span>
+          <div>LISTA EM LOTE<br/>(ATÉ 50 POR VEZ)</div>
         </div>
+        <div class="meta">
+          <span>1 cartão por linha (NUMERO|MES|ANO|CVC)</span>
+          <span id="list-count">0 / 50</span>
+        </div>
+        <textarea id="batch-list" rows="6" placeholder="4242424242424242|12|2028|123&#10;4000056655665561|05|2027|842"></textarea>
+        <button id="btn-batch" class="btn-neon-green" type="button">
+          VERIFICAR LISTA<br/>(ATÉ 50 • 5 SIMULTÂNEOS)
+        </button>
+        <div class="btn-group">
+          <button id="btn-dedup" class="btn-sub" type="button">TIRAR DUPLICADOS</button>
+          <button id="btn-copy-aptas" class="btn-sub" type="button">COPIAR APTAS 😊</button>
+          <button id="btn-copy-all" class="btn-sub" type="button">COPIAR TUDO</button>
+          <button id="btn-clear" class="btn-sub" type="button">LIMPAR</button>
+        </div>
+        <pre id="batch-log" class="log">Pronto para verificar até 50 cartões por vez sem cobrança.</pre>
       </div>
 
-      <label for="single-input">Verificação unitária (NUMERO|MES|ANO|CVC)</label>
-      <div class="row">
-        <input id="single-input" type="text" placeholder="4242424242424242|12|2028|123" style="margin-bottom:0;flex:1;min-width:210px;" />
-        <button id="btn-single" type="button">VERIFICAR UNIDADE</button>
+      <div class="panel">
+        <div class="sec-title">
+          <span class="diamond">◇</span>
+          <div>PAINEL ADMIN //<br/>GERENCIAR OPERADORES</div>
+        </div>
+        <input id="op-user" type="text" placeholder="Novo usuário" />
+        <input id="op-pass" type="password" placeholder="Senha (mín. 4)" />
+        <input id="op-quota" type="number" value="10" min="1" />
+        <button id="btn-add-op" class="btn-neon-green" type="button">SALVAR OPERADOR</button>
+        <div id="op-list" class="op-list">Operadores ativos: admin (COTA: 9999)</div>
       </div>
-
-      <hr style="border:none;border-top:1px solid #1f2b3c;margin:16px 0;" />
-
-      <div class="meta-bar">
-        <label for="batch-input" style="margin-bottom:0;">Verificação em lote / lista (1 por linha, máx. 50)</label>
-        <span id="batch-counter">0 linha(s)</span>
-      </div>
-      <textarea id="batch-input" rows="6" placeholder="4242424242424242|12|2028|123&#10;4000056655665561|05|2027|842"></textarea>
-
-      <div class="row">
-        <button id="btn-batch" type="button">VERIFICAR VÁRIAS</button>
-        <button id="btn-dedup" type="button" class="secondary">TIRAR DUPLICADOS</button>
-        <button id="btn-copy-aptas" type="button" class="secondary">COPIAR APTAS 😊</button>
-        <button id="btn-copy-all" type="button" class="secondary">COPIAR TUDO</button>
-        <button id="btn-clear" type="button" class="secondary">LIMPAR</button>
-      </div>
-
-      <pre id="output-box" class="console">Painel ADM pronto. Cole uma linha ou lista para verificar.</pre>
     </div>
   </div>
 
   <script>
-    const stripePill = document.getElementById("stripe-pill");
-    const btnLock = document.getElementById("btn-lock");
-    const admLoginCard = document.getElementById("adm-login-card");
-    const panelCard = document.getElementById("panel-card");
-    const admForm = document.getElementById("adm-form");
-    const admMsg = document.getElementById("adm-msg");
-    const btnDirectOpen = document.getElementById("btn-direct-open");
+    const loginBox = document.getElementById("login-box");
+    const appBody = document.getElementById("app-body");
+    const btnSair = document.getElementById("btn-sair");
+    const btnLogin = document.getElementById("btn-login");
+    const loginStatus = document.getElementById("login-status");
 
-    const stTotal = document.getElementById("st-total");
-    const stApto = document.getElementById("st-apto");
-    const stNapto = document.getElementById("st-napto");
-
-    const singleInput = document.getElementById("single-input");
+    const ccNum = document.getElementById("cc-num");
+    const ccExp = document.getElementById("cc-exp");
+    const ccCvc = document.getElementById("cc-cvc");
     const btnSingle = document.getElementById("btn-single");
-    const batchInput = document.getElementById("batch-input");
-    const batchCounter = document.getElementById("batch-counter");
+    const singleLog = document.getElementById("single-log");
+
+    const batchList = document.getElementById("batch-list");
+    const listCount = document.getElementById("list-count");
     const btnBatch = document.getElementById("btn-batch");
     const btnDedup = document.getElementById("btn-dedup");
     const btnCopyAptas = document.getElementById("btn-copy-aptas");
     const btnCopyAll = document.getElementById("btn-copy-all");
     const btnClear = document.getElementById("btn-clear");
-    const outputBox = document.getElementById("output-box");
+    const batchLog = document.getElementById("batch-log");
 
-    let lastResults = [];
+    const opUser = document.getElementById("op-user");
+    const opPass = document.getElementById("op-pass");
+    const opQuota = document.getElementById("op-quota");
+    const btnAddOp = document.getElementById("btn-add-op");
+    const opList = document.getElementById("op-list");
 
-    function setStats(total, aptos, naptos) {
-      stTotal.textContent = String(total);
-      stApto.textContent = String(aptos);
-      stNapto.textContent = String(naptos);
-    }
-
-    function unlockPanel(infoText) {
-      admLoginCard.classList.add("hidden");
-      panelCard.classList.remove("hidden");
-      btnLock.classList.remove("hidden");
-      if (infoText) outputBox.textContent = infoText;
-      updateCounter();
-    }
-
-    function lockPanel() {
-      panelCard.classList.add("hidden");
-      btnLock.classList.add("hidden");
-      admLoginCard.classList.remove("hidden");
-      admMsg.textContent = "Painel ADM bloqueado.";
-    }
-
-    btnDirectOpen.addEventListener("click", () => {
-      unlockPanel("Painel ADM aberto (modo direto). Cole uma linha ou lista para verificar.");
-    });
-
-    btnLock.addEventListener("click", lockPanel);
-
-    admForm.addEventListener("submit", async (e) => {
-      e.preventDefault();
-      const user = document.getElementById("adm-user").value.trim();
-      const pass = document.getElementById("adm-pass").value;
-      admMsg.textContent = "Validando credenciais ADM...";
-      try {
-        const r = await fetch("/api/adm-login", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ user, pass })
-        });
-        const data = await r.json().catch(() => null);
-        if (r.ok && data && data.ok) {
-          unlockPanel("ADM autenticado (" + data.user + "). Pronto para verificar.");
-        } else {
-          admMsg.textContent = "[FALHA] " + ((data && data.error) || "Credenciais inválidas.");
-        }
-      } catch (err) {
-        admMsg.textContent = "[ERRO] " + err.message;
-      }
-    });
+    let lastBatchResults = [];
 
     function getLines() {
-      return batchInput.value.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+      return batchList.value.split(/\\r?\\n/).map((l) => l.trim()).filter(Boolean);
     }
 
     function updateCounter() {
-      batchCounter.textContent = getLines().length + " linha(s)";
+      const n = getLines().length;
+      listCount.textContent = n + " / 50";
     }
 
     ["input", "change", "keyup", "paste"].forEach((ev) => {
-      batchInput.addEventListener(ev, () => setTimeout(updateCounter, 0));
+      batchList.addEventListener(ev, () => setTimeout(updateCounter, 0));
     });
     setInterval(updateCounter, 600);
 
-    function formatItem(item, idx) {
+    function formatResult(item, idx) {
       const verdict = item.verdict || (item.apto ? "APTO 😊" : "NÃO APTO 😔");
-      const cardInfo = item.brand ? item.brand.toUpperCase() + " •••• " + item.last4 : item.raw;
-      const msInfo = typeof item.ms === "number" ? " (" + item.ms + "ms)" : "";
-      const detail = item.message ? " -> " + item.message : item.setupIntentId ? " -> " + item.setupIntentId : "";
-      return (idx + 1) + ". [" + verdict + "] " + cardInfo + msInfo + detail;
+      const label = item.brand ? item.brand.toUpperCase() + " •••• " + item.last4 : item.raw;
+      const info = item.message ? " -> " + item.message : item.setupIntentId ? " -> " + item.setupIntentId : "";
+      return (idx + 1) + ". [" + verdict + "] " + label + info;
     }
 
     async function copyText(text) {
@@ -541,68 +558,48 @@ function renderTerminalHtml() {
       document.body.removeChild(ta);
     }
 
-    async function checkHealth() {
-      try {
-        const r = await fetch("/api/health");
-        const data = await r.json();
-        if (data.stripeConfigurada) {
-          stripePill.textContent = "Stripe: ATIVA (Sem cobrança)";
-          stripePill.classList.remove("bad");
-        } else {
-          stripePill.textContent = "Stripe: SEM CHAVE (Add STRIPE_SECRET_KEY)";
-          stripePill.classList.add("bad");
-        }
-      } catch {
-        stripePill.textContent = "API: SEM CONEXÃO";
-        stripePill.classList.add("bad");
-      }
-    }
+    btnSair.addEventListener("click", () => {
+      appBody.classList.add("hidden");
+      loginBox.classList.remove("hidden");
+      loginStatus.textContent = "Sessão encerrada.";
+    });
 
-    btnSingle.addEventListener("click", async () => {
-      const card = singleInput.value.trim();
-      if (!card) {
-        outputBox.textContent = "[ERRO] Informe uma linha para verificar.";
-        return;
-      }
-      btnSingle.disabled = true;
-      outputBox.textContent = "Verificando unidade via SetupIntent (sem cobrança)...";
+    btnLogin.addEventListener("click", async () => {
+      const user = document.getElementById("adm-user").value.trim();
+      const pass = document.getElementById("adm-pass").value;
+      loginStatus.textContent = "Entrando...";
       try {
-        const r = await fetch("/api/verify", {
+        const r = await fetch("/api/adm-login", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ card })
+          body: JSON.stringify({ user, pass })
         });
-        const raw = await r.text();
-        let data = null;
-        try { data = JSON.parse(raw); } catch {}
-        if (!data) {
-          outputBox.textContent = "[ERRO HTTP " + r.status + "] " + raw.slice(0, 200);
-          return;
+        const data = await r.json().catch(() => null);
+        if (r.ok && data && data.ok) {
+          loginBox.classList.add("hidden");
+          appBody.classList.remove("hidden");
+        } else {
+          loginStatus.textContent = (data && data.error) || "Falha no login.";
         }
-        if (!r.ok || !data.ok) {
-          outputBox.textContent = "[ERRO] " + (data.error || "Falha na verificação.");
-          return;
-        }
-        const item = data.result;
-        lastResults = [item];
-        setStats(1, item.apto ? 1 : 0, item.apto ? 0 : 1);
-        outputBox.textContent = formatItem(item, 0);
       } catch (err) {
-        outputBox.textContent = "[ERRO] " + err.message;
-      } finally {
-        btnSingle.disabled = false;
+        loginStatus.textContent = "Erro: " + err.message;
       }
     });
 
-    btnBatch.addEventListener("click", async () => {
-      updateCounter();
-      const lines = getLines();
-      if (!lines.length) {
-        outputBox.textContent = "[ERRO] Cole pelo menos uma linha na lista.";
+    btnSingle.addEventListener("click", async () => {
+      const num = ccNum.value.replace(/\\D/g, "");
+      const expParts = ccExp.value.split(/[^0-9]+/).filter(Boolean);
+      const mm = expParts[0] || "";
+      const aa = expParts[1] || "";
+      const cvc = ccCvc.value.replace(/\\D/g, "");
+      const line = [num, mm, aa, cvc].filter(Boolean).join("|");
+
+      if (!line) {
+        singleLog.textContent = "[ERRO] Preencha o cartão.";
         return;
       }
-      btnBatch.disabled = true;
-      lastResults = [];
-      outputBox.textContent = "Verificando " + lines.length + " item(ns) (até 5 simultâneos, sem cobrança)...";
+
+      btnSingle.disabled = true;
+      singleLog.textContent = "Validando aptidão para assinatura (sem cobrança)...";
       try {
-        const 
+      
