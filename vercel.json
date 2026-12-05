@@ -2,22 +2,6 @@
   "version": 2,
   "rewrites": [
     {
-      "source": "/api/(.*)",
-      "destination": "/api/index.js"
-    },
-    {
-      "source": "/health",
-      "destination": "/api/index.js"
-    },
-    {
-      "source": "/verify",
-      "destination": "/api/index.js"
-    },
-    {
-      "source": "/verify-batch",
-      "destination": "/api/index.js"
-    },
-    {
       "source": "/(.*)",
       "destination": "/api/index.js"
     }
