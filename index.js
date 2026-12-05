@@ -11,6 +11,23 @@ const CONCURRENCY = 5;
 const MAX_BATCH = 50;
 const operators = [{ user: ADM_USER, quota: 9999 }];
 
+function onlyDigits(str) {
+  let out = "";
+  const s = String(str || "");
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c >= 48 && c <= 57) out += s[i];
+  }
+  return out;
+}
+
+function splitLines(str) {
+  return String(str || "")
+    .split(/\r?\n/)
+    .map((x) => x.trim())
+    .filter(Boolean);
+}
+
 async function stripePost(path, params) {
   const form = new URLSearchParams();
   const walk = (prefix, v) => {
@@ -36,12 +53,16 @@ async function stripePost(path, params) {
 }
 
 function parseCard(raw) {
-  const parts = String(raw || "").trim().split(/[|/:;\s]+/).map((s) => s.trim()).filter(Boolean);
+  const parts = String(raw || "")
+    .trim()
+    .split(/[|/:;\s]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
   if (parts.length < 4) return { ok: false, err: "Use NUMERO|MES|ANO|CVC" };
-  const number = parts[0].replace(/\D/g, "");
-  const expMonth = Number(parts[1].replace(/\D/g, ""));
-  let expYear = Number(parts[2].replace(/\D/g, ""));
-  const cvc = parts[3].replace(/\D/g, "");
+  const number = onlyDigits(parts[0]);
+  const expMonth = Number(onlyDigits(parts[1]));
+  let expYear = Number(onlyDigits(parts[2]));
+  const cvc = onlyDigits(parts[3]);
   if (expYear > 0 && expYear < 100) expYear += 2000;
   if (number.length < 12 || number.length > 19) return { ok: false, number, err: "Número inválido" };
   if (!expMonth || expMonth < 1 || expMonth > 12) return { ok: false, number, err: "Mês inválido" };
@@ -113,7 +134,7 @@ app.post(["/api/verify", "/verify"], async (req, res) => {
 app.post(["/api/verify-batch", "/verify-batch"], async (req, res) => {
   const list = Array.isArray(req.body?.items)
     ? req.body.items.map((x) => String(x || "").trim()).filter(Boolean)
-    : String(req.body?.text || "").split(/\r?\n/).map((x) => x.trim()).filter(Boolean);
+    : splitLines(req.body?.text || "");
   if (!list.length) return res.status(400).json({ ok: false, error: "Lista vazia" });
   if (list.length > MAX_BATCH) return res.status(400).json({ ok: false, error: "Máximo de 50 por vez" });
   const results = await verifyBatch(list);
@@ -133,6 +154,8 @@ app.post(["/api/operators", "/operators"], (req, res) => {
 });
 
 function htmlPage() {
+  const NL = String.fromCharCode(10);
+  const CR = String.fromCharCode(13);
   return `<!DOCTYPE html>
 <html lang="pt-BR">
 <head>
@@ -204,18 +227,40 @@ pre{background:#050811;border:1px solid #1b2e4b;border-radius:10px;padding:10px;
 </div>
 </div>
 <script>
+const NL = ${JSON.stringify(NL)};
+const CR = ${JSON.stringify(CR)};
 const $ = (id) => document.getElementById(id);
 let last = [];
-function getLines() {
-  const v = $("list").value || "";
-  return v.split(/\\r?\\n/).map((s) => s.trim()).filter(Boolean);
+
+function digitsOnly(str) {
+  let out = "";
+  const s = String(str || "");
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c >= 48 && c <= 57) out += s[i];
+  }
+  return out;
 }
+
+function getLines() {
+  const raw = String($("list").value || "").split(CR).join("");
+  return raw.split(NL).map((s) => s.trim()).filter(Boolean);
+}
+
 function upd() {
   $("cnt").textContent = getLines().length + " / 50";
 }
-["input", "change", "keyup", "paste"].forEach((ev) => $("list").addEventListener(ev, () => setTimeout(upd, 0)));
-setInterval(upd, 400);
-const fmt = (r, i) => (i + 1) + ". [" + (r.verdict || (r.apto ? "APTO 😊" : "NÃO APTO 😔")) + "] " + (r.brand ? r.brand.toUpperCase() + " •••• " + r.last4 : r.raw) + (r.msg ? " -> " + r.msg : "");
+
+["input", "change", "keyup", "paste"].forEach((ev) => {
+  $("list").addEventListener(ev, () => setTimeout(upd, 0));
+});
+setInterval(upd, 300);
+
+const fmt = (r, i) =>
+  (i + 1) + ". [" + (r.verdict || (r.apto ? "APTO 😊" : "NÃO APTO 😔")) + "] " +
+  (r.brand ? r.brand.toUpperCase() + " •••• " + r.last4 : r.raw) +
+  (r.msg ? " -> " + r.msg : "");
+
 const cp = async (t) => {
   if (navigator.clipboard && navigator.clipboard.writeText) return navigator.clipboard.writeText(t);
   const a = document.createElement("textarea");
@@ -225,27 +270,61 @@ const cp = async (t) => {
   document.execCommand("copy");
   a.remove();
 };
-$("sair").onclick = () => { $("mainBox").classList.add("hide"); $("loginBox").classList.remove("hide"); };
-$("lb").onclick = async () => {
-  const r = await fetch("/api/adm-login", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ user: $("lu").value.trim(), pass: $("lp").value }) });
-  const d = await r.json().catch(() => null);
-  if (r.ok && d && d.ok) { $("loginBox").classList.add("hide"); $("mainBox").classList.remove("hide"); upd(); }
-  else $("lout").textContent = (d && d.error) || "Erro";
+
+$("sair").onclick = () => {
+  $("mainBox").classList.add("hide");
+  $("loginBox").classList.remove("hide");
 };
+
+$("lb").onclick = async () => {
+  const r = await fetch("/api/adm-login", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ user: $("lu").value.trim(), pass: $("lp").value })
+  });
+  const d = await r.json().catch(() => null);
+  if (r.ok && d && d.ok) {
+    $("loginBox").classList.add("hide");
+    $("mainBox").classList.remove("hide");
+    upd();
+  } else {
+    $("lout").textContent = (d && d.error) || "Erro";
+  }
+};
+
 $("b1").onclick = async () => {
-  const ep = String($("e").value || "").split(/[^0-9]+/).filter(Boolean);
-  const num = String($("n").value || "").replace(/[^0-9]+/g, "");
-  const cvc = String($("c").value || "").replace(/[^0-9]+/g, "");
-  const card = [num, ep[0] || "", ep[1] || "", cvc].filter(Boolean).join("|");
+  const num = digitsOnly($("n").value);
+  const expRaw = String($("e").value || "");
+  let mm = "";
+  let aa = "";
+  let cur = "";
+  const parts = [];
+  for (let i = 0; i < expRaw.length; i++) {
+    const ch = expRaw[i];
+    if (ch >= "0" && ch <= "9") cur += ch;
+    else if (cur) { parts.push(cur); cur = ""; }
+  }
+  if (cur) parts.push(cur);
+  mm = parts[0] || "";
+  aa = parts[1] || "";
+  const cvc = digitsOnly($("c").value);
+  const card = [num, mm, aa, cvc].filter(Boolean).join("|");
   $("b1").disabled = true;
   $("o1").textContent = "Verificando...";
   try {
-    const r = await fetch("/api/verify", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ card }) });
+    const r = await fetch("/api/verify", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ card })
+    });
     const d = await r.json();
     $("o1").textContent = d && d.ok ? fmt(d.result, 0) : ((d && d.error) || "Erro");
-  } catch (err) { $("o1").textContent = err.message; }
+  } catch (err) {
+    $("o1").textContent = err.message;
+  }
   $("b1").disabled = false;
 };
+
 $("b2").onclick = async () => {
   upd();
   const items = getLines();
@@ -254,42 +333,74 @@ $("b2").onclick = async () => {
   $("b2").disabled = true;
   $("o2").textContent = "Verificando " + items.length + "...";
   try {
-    const r = await fetch("/api/verify-batch", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ items }) });
+    const r = await fetch("/api/verify-batch", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ items })
+    });
     const d = await r.json();
     if (d && d.ok) {
       last = d.results || [];
-      $("o2").textContent = "TOTAL: " + d.total + " | APTO 😊: " + d.liveCount + " | NÃO APTO 😔: " + d.notAptCount + "\\n\\n" + last.map(fmt).join("\\n");
-    } else $("o2").textContent = (d && d.error) || "Erro";
-  } catch (err) { $("o2").textContent = err.message; }
+      $("o2").textContent =
+        "TOTAL: " + d.total + " | APTO 😊: " + d.liveCount + " | NÃO APTO 😔: " + d.notAptCount + NL + NL +
+        last.map(fmt).join(NL);
+    } else {
+      $("o2").textContent = (d && d.error) || "Erro";
+    }
+  } catch (err) {
+    $("o2").textContent = err.message;
+  }
   $("b2").disabled = false;
 };
+
 $("dedup").onclick = () => {
   const u = [...new Set(getLines())];
-  $("list").value = u.join("\\n");
+  $("list").value = u.join(NL);
   upd();
   $("o2").textContent = "Únicos: " + u.length;
 };
+
 $("cAptas").onclick = async () => {
   const a = last.filter((x) => Boolean(x.apto));
   if (!a.length) return ($("o2").textContent = "Nenhuma APTO 😊.");
-  const t = a.map(fmt).join("\\n");
+  const t = a.map(fmt).join(NL);
   await cp(t);
-  $("o2").textContent = "Copiadas " + a.length + " APTO(S):\\n\\n" + t;
+  $("o2").textContent = "Copiadas " + a.length + " APTO(S):" + NL + NL + t;
 };
+
 $("cAll").onclick = async () => {
   if (!$("o2").textContent) return;
   await cp($("o2").textContent);
-  $("o2").textContent += "\\n[COPIADO]";
+  $("o2").textContent += NL + "[COPIADO]";
 };
-$("clr").onclick = () => { $("list").value = ""; last = []; upd(); $("o2").textContent = "Limpo."; };
+
+$("clr").onclick = () => {
+  $("list").value = "";
+  last = [];
+  upd();
+  $("o2").textContent = "Limpo.";
+};
+
 $("ob").onclick = async () => {
-  const r = await fetch("/api/operators", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ username: $("ou").value.trim(), password: $("op").value, quota: Number($("oq").value || 10) }) });
+  const r = await fetch("/api/operators", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      username: $("ou").value.trim(),
+      password: $("op").value,
+      quota: Number($("oq").value || 10)
+    })
+  });
   const d = await r.json();
   if (d && d.ok) {
     $("olist").textContent = "Operadores: " + d.operators.map((o) => o.user + " (COTA: " + o.quota + ")").join(" • ");
-    $("ou").value = ""; $("op").value = "";
-  } else $("olist").textContent = (d && d.error) || "Erro";
+    $("ou").value = "";
+    $("op").value = "";
+  } else {
+    $("olist").textContent = (d && d.error) || "Erro";
+  }
 };
+
 upd();
 </script>
 </body>
