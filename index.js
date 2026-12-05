@@ -124,7 +124,6 @@ async function verifySingleCard(rawLine) {
   }
 }
 
-// Executa vários itens em paralelo respeitando um limite de concorrência e preservando a ordem
 async function verifyBatchConcurrent(items, concurrency = CONCURRENCY_LIMIT) {
   const output = new Array(items.length);
   let nextIndex = 0;
@@ -167,7 +166,7 @@ app.post(["/api/verify", "/verify"], async (req, res) => {
 
 app.post(["/api/verify-batch", "/verify-batch"], async (req, res) => {
   const rawList = Array.isArray(req.body?.items)
-    ? req.body.items
+    ? req.body.items.map((l) => String(l || "").trim()).filter(Boolean)
     : String(req.body?.text || "")
         .split(/\r?\n/)
         .map((l) => l.trim())
@@ -332,6 +331,209 @@ function renderTerminalHtml() {
     const stripeStatus = document.getElementById("stripe-status");
     const singleInput = document.getElementById("single-input");
     const btnSingle = document.getElementById("btn-single");
+    const batchInput = document.getElementById("batch-input");
+    const batchCounter = document.getElementById("batch-counter");
+    const btnBatch = document.getElementById("btn-batch");
+    const btnDedup = document.getElementById("btn-dedup");
+    const btnCopyAptas = document.getElementById("btn-copy-aptas");
+    const btnCopyAll = document.getElementById("btn-copy-all");
+    const btnClear = document.getElementById("btn-clear");
+    const outputBox = document.getElementById("output-box");
+
+    let lastBatchResults = [];
+
+    function getBatchLines() {
+      return batchInput.value.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    }
+
+    function updateBatchCounter() {
+      batchCounter.textContent = getBatchLines().length + " linha(s) na lista";
+    }
+
+    ["input", "change", "keyup", "paste"].forEach((ev) => {
+      batchInput.addEventListener(ev, () => setTimeout(updateBatchCounter, 0));
+    });
+    setInterval(updateBatchCounter, 600);
+
+    function formatCardLabel(item) {
+      return item.brand ? item.brand.toUpperCase() + " •••• " + item.last4 : item.raw;
+    }
+
+    function formatResultLine(item, idx) {
+      const verdict = item.verdict || (item.apto ? "APTO 😊" : "NÃO APTO 😔");
+      const extra = item.message ? " -> " + item.message : item.setupIntentId ? " -> " + item.setupIntentId : "";
+      return (idx + 1) + ". [" + verdict + "] " + formatCardLabel(item) + extra;
+    }
+
+    async function copyText(text) {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(text);
+        return;
+      }
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      document.body.removeChild(ta);
+    }
+
+    async function checkHealth() {
+      try {
+        const r = await fetch("/api/health");
+        const data = await r.json();
+        stripeStatus.textContent = data.stripeConfigurada ? "Stripe: CONFIGURADA" : "Stripe: SEM CHAVE";
+      } catch {
+        stripeStatus.textContent = "Stripe: SEM CONEXÃO";
+      }
+    }
+
+    async function runSingleVerification() {
+      const card = singleInput.value.trim();
+      if (!card) {
+        outputBox.textContent = "[ERRO] Informe uma linha para verificar.";
+        return;
+      }
+      btnSingle.disabled = true;
+      outputBox.textContent = "Enviando verificação unitária (sem cobrança)...";
+      try {
+        const r = await fetch("/api/verify", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ card })
+        });
+        const rawText = await r.text();
+        let data = null;
+        try { data = JSON.parse(rawText); } catch {}
+        if (!data) {
+          outputBox.textContent = "[ERRO HTTP " + r.status + "] " + rawText.slice(0, 180);
+          return;
+        }
+        if (!r.ok || !data.ok) {
+          outputBox.textContent = "[ERRO] " + (data.error || "Falha na verificação.");
+          return;
+        }
+        const item = data.result;
+        const verdict = item.verdict || (item.apto ? "APTO 😊" : "NÃO APTO 😔");
+        const extra = item.message ? " -> " + item.message : item.setupIntentId ? " -> " + item.setupIntentId : "";
+        outputBox.textContent = "[" + verdict + "] " + formatCardLabel(item) + extra;
+      } catch (err) {
+        outputBox.textContent = "[ERRO DE REDE] " + err.message;
+      } finally {
+        btnSingle.disabled = false;
+      }
+    }
+
+    btnSingle.addEventListener("click", runSingleVerification);
+
+    btnDedup.addEventListener("click", () => {
+      const lines = getBatchLines();
+      const unique = Array.from(new Set(lines));
+      const removed = lines.length - unique.length;
+      batchInput.value = unique.join("\n");
+      updateBatchCounter();
+      outputBox.textContent = removed > 0
+        ? "Removido(s) " + removed + " duplicado(s). Restam " + unique.length + " linha(s)."
+        : "Nenhum duplicado encontrado (" + unique.length + " linha(s)).";
+    });
+
+    btnCopyAptas.addEventListener("click", async () => {
+      const aptas = lastBatchResults.filter((item) => Boolean(item.apto));
+      if (!aptas.length) {
+        outputBox.textContent = "[AVISO] Nenhuma APTO 😊 para copiar.";
+        return;
+      }
+      const textoAptas = aptas.map((item, idx) => formatResultLine(item, idx)).join("\n");
+      try {
+        await copyText(textoAptas);
+        outputBox.textContent = "Copiado(s) " + aptas.length + " item(ns) APTO 😊:\n\n" + textoAptas;
+      } catch (err) {
+        outputBox.textContent = "[ERRO AO COPIAR] " + err.message;
+      }
+    });
+
+    btnCopyAll.addEventListener("click", async () => {
+      const txt = outputBox.textContent || "";
+      if (!txt.trim() || txt === "Pronto para verificar.") {
+        outputBox.textContent = "[AVISO] Nada para copiar.";
+        return;
+      }
+      try {
+        await copyText(txt);
+        outputBox.textContent = txt + "\n\n[COPIADO]";
+      } catch (err) {
+        outputBox.textContent = "[ERRO AO COPIAR] " + err.message;
+      }
+    });
+
+    btnClear.addEventListener("click", () => {
+      batchInput.value = "";
+      lastBatchResults = [];
+      updateBatchCounter();
+      outputBox.textContent = "Pronto para verificar.";
+    });
+
+    async function runBatchVerification() {
+      updateBatchCounter();
+      const lines = getBatchLines();
+      if (!lines.length) {
+        outputBox.textContent = "[ERRO] Cole pelo menos uma linha na caixa de lista.";
+        return;
+      }
+      btnBatch.disabled = true;
+      lastBatchResults = [];
+      outputBox.textContent = "Enviando " + lines.length + " item(ns) para verificação simultânea (sem cobrança)...";
+      try {
+        const r = await fetch("/api/verify-batch", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ items: lines, text: batchInput.value })
+        });
+        const rawText = await r.text();
+        let data = null;
+        try { data = JSON.parse(rawText); } catch {}
+        if (!data) {
+          outputBox.textContent = "[ERRO HTTP " + r.status + "] " + rawText.slice(0, 180);
+          return;
+        }
+        if (!r.ok || !data.ok) {
+          outputBox.textContent = "[ERRO] " + (data.error || "Falha ao processar lote.");
+          return;
+        }
+        lastBatchResults = Array.isArray(data.results) ? data.results : [];
+        const linhas = lastBatchResults.map((item, idx) => formatResultLine(item, idx));
+        const naoAptos = typeof data.notAptCount === "number" ? data.notAptCount : (data.total - data.liveCount);
+        outputBox.textContent =
+          "Concluído: " + data.liveCount + " aptos 😊 | " + naoAptos + " não aptos 😔 (Total: " + data.total + ")\n\n" +
+          linhas.join("\n");
+      } catch (err) {
+        outputBox.textContent = "[ERRO DE REDE] " + err.message;
+      } finally {
+        btnBatch.disabled = false;
+      }
+    }
+
+    btnBatch.addEventListener("click", runBatchVerification);
+
+    updateBatchCounter();
+    checkHealth();
+  </script>
+</body>
+</html>`;
+}
+
+app.get("*", (req, res) => {
+  res.setHeader("Content-Type", "text/html; charset=utf-8");
+  res.send(renderTerminalHtml());
+});
+
+if (require.main === module) {
+  app.listen(PORT, () => {
+    console.log(`Nexus Terminal rodando na porta ${PORT}`);
+  });
+}
+
+module.exports = app;ById("btn-single");
     const batchInput = document.getElementById("batch-input");
     const batchCounter = document.getElementById("batch-counter");
     const btnBatch = document.getElementById("btn-batch");
