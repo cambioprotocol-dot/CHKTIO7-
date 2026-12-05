@@ -1,13 +1,13 @@
 {
-  "name": "nexus-zero-auth-terminal",
-  "version": "5.0.0",
-  "description": "Zero Auth Nexus Terminal com Express e Stripe SetupIntent (Vercel Ready)",
-  "main": "app.js",
+  "name": "nexus-terminal",
+  "version": "5.3.0",
+  "private": true,
+  "main": "api/index.js",
   "scripts": {
-    "start": "node app.js"
+    "start": "node api/index.js"
   },
   "dependencies": {
-    "express": "^4.21.0",
-    "stripe": "^17.0.0"
+    "express": "^4.21.2",
+    "stripe": "^17.5.0"
   }
 }
