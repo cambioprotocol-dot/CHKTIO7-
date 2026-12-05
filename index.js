@@ -50,7 +50,6 @@ function parseCardLine(line) {
   return { valid: true, number, expMonth, expYear, cvc };
 }
 
-// Sem cobrança: PaymentMethod + Customer + SetupIntent (off_session)
 async function verifySingleCard(rawLine) {
   const parsed = parseCardLine(rawLine);
   if (!parsed.valid) {
@@ -156,41 +155,49 @@ app.get(["/api/health", "/health"], (req, res) => {
 });
 
 app.post(["/api/verify", "/verify"], async (req, res) => {
-  const line = String(req.body?.card || req.body?.line || "").trim();
-  if (!line) {
-    return res.status(400).json({ ok: false, error: "Informe os dados do cartão." });
+  try {
+    const line = String(req.body?.card || req.body?.line || "").trim();
+    if (!line) {
+      return res.status(400).json({ ok: false, error: "Informe os dados do cartão." });
+    }
+    const result = await verifySingleCard(line);
+    return res.json({ ok: true, charged: false, result });
+  } catch (err) {
+    return res.status(500).json({ ok: false, error: err.message || "Erro interno" });
   }
-  const result = await verifySingleCard(line);
-  return res.json({ ok: true, charged: false, result });
 });
 
 app.post(["/api/verify-batch", "/verify-batch"], async (req, res) => {
-  const rawList = Array.isArray(req.body?.items)
-    ? req.body.items.map((l) => String(l || "").trim()).filter(Boolean)
-    : String(req.body?.text || "")
-        .split(/\r?\n/)
-        .map((l) => l.trim())
-        .filter(Boolean);
+  try {
+    const rawList = Array.isArray(req.body?.items)
+      ? req.body.items.map((l) => String(l || "").trim()).filter(Boolean)
+      : String(req.body?.text || "")
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter(Boolean);
 
-  if (!rawList.length) {
-    return res.status(400).json({ ok: false, error: "Lista vazia para verificar." });
+    if (!rawList.length) {
+      return res.status(400).json({ ok: false, error: "Lista vazia para verificar." });
+    }
+    if (rawList.length > 50) {
+      return res.status(400).json({ ok: false, error: "Máximo de 50 itens por lote." });
+    }
+
+    const results = await verifyBatchConcurrent(rawList, CONCURRENCY_LIMIT);
+    const liveCount = results.filter((r) => r.apto).length;
+
+    return res.json({
+      ok: true,
+      charged: false,
+      concurrentWorkers: CONCURRENCY_LIMIT,
+      total: results.length,
+      liveCount,
+      notAptCount: results.length - liveCount,
+      results
+    });
+  } catch (err) {
+    return res.status(500).json({ ok: false, error: err.message || "Erro interno" });
   }
-  if (rawList.length > 50) {
-    return res.status(400).json({ ok: false, error: "Máximo de 50 itens por lote." });
-  }
-
-  const results = await verifyBatchConcurrent(rawList, CONCURRENCY_LIMIT);
-  const liveCount = results.filter((r) => r.apto).length;
-
-  return res.json({
-    ok: true,
-    charged: false,
-    concurrentWorkers: CONCURRENCY_LIMIT,
-    total: results.length,
-    liveCount,
-    notAptCount: results.length - liveCount,
-    results
-  });
 });
 
 function renderTerminalHtml() {
@@ -533,188 +540,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = app;ById("btn-single");
-    const batchInput = document.getElementById("batch-input");
-    const batchCounter = document.getElementById("batch-counter");
-    const btnBatch = document.getElementById("btn-batch");
-    const btnDedup = document.getElementById("btn-dedup");
-    const btnCopyAptas = document.getElementById("btn-copy-aptas");
-    const btnCopyAll = document.getElementById("btn-copy-all");
-    const btnClear = document.getElementById("btn-clear");
-    const outputBox = document.getElementById("output-box");
-
-    let lastBatchResults = [];
-
-    function getBatchLines() {
-      return batchInput.value.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-    }
-
-    function updateBatchCounter() {
-      batchCounter.textContent = getBatchLines().length + " linha(s) na lista";
-    }
-
-    batchInput.addEventListener("input", updateBatchCounter);
-
-    function formatCardLabel(item) {
-      return item.brand ? item.brand.toUpperCase() + " •••• " + item.last4 : item.raw;
-    }
-
-    function formatResultLine(item, idx) {
-      const verdict = item.verdict || (item.apto ? "APTO 😊" : "NÃO APTO 😔");
-      const extra = item.message ? " -> " + item.message : item.setupIntentId ? " -> " + item.setupIntentId : "";
-      return (idx + 1) + ". [" + verdict + "] " + formatCardLabel(item) + extra;
-    }
-
-    async function copyText(text) {
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        await navigator.clipboard.writeText(text);
-        return;
-      }
-      const ta = document.createElement("textarea");
-      ta.value = text;
-      document.body.appendChild(ta);
-      ta.select();
-      document.execCommand("copy");
-      document.body.removeChild(ta);
-    }
-
-    async function checkHealth() {
-      try {
-        const r = await fetch("/api/health");
-        const data = await r.json();
-        stripeStatus.textContent = data.stripeConfigurada ? "Stripe: CONFIGURADA" : "Stripe: SEM CHAVE";
-      } catch {
-        stripeStatus.textContent = "Stripe: SEM CONEXÃO";
-      }
-    }
-
-    btnSingle.addEventListener("click", async () => {
-      const card = singleInput.value.trim();
-      if (!card) {
-        outputBox.textContent = "[ERRO] Informe uma linha para verificar.";
-        return;
-      }
-      btnSingle.disabled = true;
-      outputBox.textContent = "Verificando unidade (sem cobrança)...";
-      try {
-        const r = await fetch("/api/verify", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ card })
-        });
-        const data = await r.json();
-        if (!r.ok || !data.ok) {
-          outputBox.textContent = "[ERRO] " + (data.error || "Falha na verificação.");
-          return;
-        }
-        const item = data.result;
-        const verdict = item.verdict || (item.apto ? "APTO 😊" : "NÃO APTO 😔");
-        const extra = item.message ? " -> " + item.message : item.setupIntentId ? " -> " + item.setupIntentId : "";
-        outputBox.textContent = "[" + verdict + "] " + formatCardLabel(item) + extra;
-      } catch (err) {
-        outputBox.textContent = "[ERRO] " + err.message;
-      } finally {
-        btnSingle.disabled = false;
-      }
-    });
-
-    btnDedup.addEventListener("click", () => {
-      const lines = getBatchLines();
-      const unique = Array.from(new Set(lines));
-      const removed = lines.length - unique.length;
-      batchInput.value = unique.join("\n");
-      updateBatchCounter();
-      outputBox.textContent = removed > 0
-        ? "Removido(s) " + removed + " duplicado(s). Restam " + unique.length + " linha(s)."
-        : "Nenhum duplicado encontrado (" + unique.length + " linha(s)).";
-    });
-
-    btnCopyAptas.addEventListener("click", async () => {
-      const aptas = lastBatchResults.filter((item) => Boolean(item.apto));
-      if (!aptas.length) {
-        outputBox.textContent = "[AVISO] Nenhuma APTO 😊 para copiar.";
-        return;
-      }
-      const textoAptas = aptas.map((item, idx) => formatResultLine(item, idx)).join("\n");
-      try {
-        await copyText(textoAptas);
-        outputBox.textContent = "Copiado(s) " + aptas.length + " item(ns) APTO 😊:\n\n" + textoAptas;
-      } catch (err) {
-        outputBox.textContent = "[ERRO AO COPIAR] " + err.message;
-      }
-    });
-
-    btnCopyAll.addEventListener("click", async () => {
-      const txt = outputBox.textContent || "";
-      if (!txt.trim() || txt === "Pronto para verificar.") {
-        outputBox.textContent = "[AVISO] Nada para copiar.";
-        return;
-      }
-      try {
-        await copyText(txt);
-        outputBox.textContent = txt + "\n\n[COPIADO]";
-      } catch (err) {
-        outputBox.textContent = "[ERRO AO COPIAR] " + err.message;
-      }
-    });
-
-    btnClear.addEventListener("click", () => {
-      batchInput.value = "";
-      lastBatchResults = [];
-      updateBatchCounter();
-      outputBox.textContent = "Pronto para verificar.";
-    });
-
-    async function runBatchVerification() {
-      const lines = getBatchLines();
-      if (!lines.length) {
-        outputBox.textContent = "[ERRO] Cole pelo menos uma linha para verificar várias ao mesmo tempo.";
-        return;
-      }
-      btnBatch.disabled = true;
-      lastBatchResults = [];
-      outputBox.textContent = "Verificando " + lines.length + " item(ns) em paralelo (até 5 simultâneos, sem cobrança)...";
-      try {
-        const r = await fetch("/api/verify-batch", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ items: lines })
-        });
-        const data = await r.json();
-        if (!r.ok || !data.ok) {
-          outputBox.textContent = "[ERRO] " + (data.error || "Falha ao processar lote.");
-          return;
-        }
-        lastBatchResults = Array.isArray(data.results) ? data.results : [];
-        const linhas = lastBatchResults.map((item, idx) => formatResultLine(item, idx));
-        const naoAptos = typeof data.notAptCount === "number" ? data.notAptCount : (data.total - data.liveCount);
-        outputBox.textContent =
-          "Concluído: " + data.liveCount + " aptos 😊 | " + naoAptos + " não aptos 😔 (Total: " + data.total + ")\n\n" +
-          linhas.join("\n");
-      } catch (err) {
-        outputBox.textContent = "[ERRO] " + err.message;
-      } finally {
-        btnBatch.disabled = false;
-      }
-    }
-
-    btnBatch.addEventListener("click", runBatchVerification);
-
-    checkHealth();
-  </script>
-</body>
-</html>`;
-}
-
-app.get("*", (req, res) => {
-  res.setHeader("Content-Type", "text/html; charset=utf-8");
-  res.send(renderTerminalHtml());
-});
-
-if (require.main === module) {
-  app.listen(PORT, () => {
-    console.log(`Nexus Terminal rodando na porta ${PORT}`);
-  });
-}
-
-module.exports = app;
+module.exports = (req, res) => app(req, res);
